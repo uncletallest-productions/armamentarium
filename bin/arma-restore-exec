@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""arma-restore-exec -- put back a dropped exec bit, inside tight bounds.
+
+Installed root-owned in /usr/local/bin. Agents reach it only through two exec.json rules:
+
+    arma-restore-exec FILE...          rule 'restore-exec'      (always)
+    arma-restore-exec --new FILE...    rule 'restore-exec-new'  (elevated: one operator grant)
+
+WHY: editors that write a temp file and rename it over the original (the filesystem MCP's
+edit_file, arma_write_file) leave a 0644 file behind. On a `#!` script that drops the exec
+bit, the pre-commit hook then refuses the commit, and Jerry has to chmod by hand. This tool
+lets an agent undo exactly that, and nothing more.
+
+BOUNDS (every file must pass every check, or NOTHING is changed):
+  - FILE is an absolute path to a regular file (no symlinks), owned by the caller.
+  - It lives in a git repo whose top level matches a `git-agents` root in the operator's
+    ~/.config/armamentarium/exec.json (the same roots the git-add rule uses).
+  - Its first two bytes are `#!`.
+  - No setuid / setgid / sticky bits on it.
+  - Default (restore): git already records it as 100755, in the index or in HEAD. The tool
+    only puts back a bit the edit dropped; it never hands out a new one.
+  - --new (grant): git does NOT record it as 100755 yet (else use restore), and the path is
+    not gitignored. This is the operator-approved path for brand-new scripts.
+The change itself: add x wherever r is already set (0644 -> 0755, 0664 -> 0775). No other
+mode bit moves. Every change is logged to the journal: `journalctl -t arma-restore-exec`.
+
+Exit: 0 done (or nothing to do), 1 refused (nothing changed), 2 usage.
+Stdlib only, on purpose: it must run from /usr/local/bin without armamentarium's venv.
+"""
+
+import fnmatch
+import json
+import os
+import stat
+import subprocess
+import sys
+import syslog
+
+TAG = "arma-restore-exec"
+POLICY = os.path.expanduser("~/.config/armamentarium/exec.json")
+# The exec.json root whose repos this tool may touch. Must be the same root the rules'
+# {file:ROOT...} slot names (the shipped example calls it repos-write; edit to match).
+ROOT_NAME = "git-agents"
+
+GIT = [
+    "git",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "protocol.ext.allow=never",
+    "--no-pager",
+    "--literal-pathspecs",
+]
+
+
+class Refused(Exception):
+    pass
+
+
+def git_run(top, *args, literal=True):
+    """Run git in `top` with a scrubbed environment; return the CompletedProcess."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    base = GIT if literal else [a for a in GIT if a != "--literal-pathspecs"]
+    return subprocess.run(base + ["-C", top, *args], capture_output=True, text=True, env=env)
+
+
+def git(top, *args):
+    """Run git in `top`; return stdout, or None on a nonzero exit."""
+    r = git_run(top, *args)
+    return r.stdout if r.returncode == 0 else None
+
+
+def is_ignored(top, rel):
+    """git check-ignore: 0 = ignored, 1 = not. It takes paths, not pathspecs, and refuses
+    --literal-pathspecs (exit 128), so it runs without that flag. Anything else refuses:
+    an error must never read as 'not ignored'."""
+    r = git_run(top, "check-ignore", "-q", "--", rel, literal=False)
+    if r.returncode in (0, 1):
+        return r.returncode == 0
+    raise Refused(f"{rel}: git check-ignore failed ({r.returncode}): {r.stderr.strip()}")
+
+
+def agent_roots(policy_path=None):
+    """The git-agents root patterns from the operator's exec policy."""
+    policy_path = policy_path or POLICY
+    try:
+        with open(policy_path, encoding="utf-8") as f:
+            policy = json.load(f)
+        root = policy["roots"][ROOT_NAME]
+        # Both policy forms: a bare list, or {"patterns": [...], "resolve": ...}.
+        patterns = root["patterns"] if isinstance(root, dict) else root
+        if not isinstance(patterns, list) or not all(isinstance(p, str) for p in patterns):
+            raise TypeError("patterns must be a list of strings")
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise Refused(f"cannot read the '{ROOT_NAME}' roots from {policy_path}: {e}")
+    return [os.path.realpath(os.path.expanduser(p)) for p in patterns]
+
+
+def in_agent_root(top, roots):
+    """True if the repo top level IS one of the roots. Matched per path segment, so a `*`
+    never spans a `/` (fnmatch alone would let Fabrica/*/* match Fabrica/a/b/c)."""
+    parts = os.path.realpath(top).split("/")
+    for pat in roots:
+        segs = pat.split("/")
+        if len(segs) == len(parts) and all(
+                fnmatch.fnmatchcase(p, s) for p, s in zip(parts, segs)):
+            return True
+    return False
+
+
+def git_modes(top, rel):
+    """Modes git records for rel: (index_mode or None, head_mode or None)."""
+    idx = git(top, "ls-files", "-s", "--", rel)
+    index_mode = idx.split()[0] if idx and idx.strip() else None
+    head_mode = None
+    if git(top, "rev-parse", "--verify", "-q", "HEAD") is not None:
+        tree = git(top, "ls-tree", "HEAD", "--", rel)
+        head_mode = tree.split()[0] if tree and tree.strip() else None
+    return index_mode, head_mode
+
+
+def check(path, new, roots):
+    """Validate one file. Returns (path, old_mode, new_mode, why, (dev, ino)); raises Refused."""
+    if not os.path.isabs(path):
+        raise Refused(f"{path}: must be an absolute path")
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        raise Refused(f"{path}: {e.strerror}")
+    if stat.S_ISLNK(st.st_mode):
+        raise Refused(f"{path}: is a symlink")
+    if not stat.S_ISREG(st.st_mode):
+        raise Refused(f"{path}: not a regular file")
+    if st.st_uid != os.getuid():
+        raise Refused(f"{path}: not owned by the caller")
+    if st.st_mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX):
+        raise Refused(f"{path}: has setuid/setgid/sticky bits; not touching it")
+
+    with open(path, "rb") as f:
+        if f.read(2) != b"#!":
+            raise Refused(f"{path}: does not start with #!")
+
+    top = git(os.path.dirname(path), "rev-parse", "--show-toplevel")
+    if not top:
+        raise Refused(f"{path}: not inside a git repo")
+    top = top.strip()
+    if not in_agent_root(top, roots):
+        raise Refused(f"{path}: repo {top} is not a '{ROOT_NAME}' root")
+    rel = os.path.relpath(os.path.realpath(path), os.path.realpath(top))
+    if rel.startswith(".."):
+        raise Refused(f"{path}: resolves outside its repo")
+
+    index_mode, head_mode = git_modes(top, rel)
+    recorded_exec = "100755" in (index_mode, head_mode)
+    if new:
+        if recorded_exec:
+            raise Refused(f"{path}: git already records 100755; use plain restore, not --new")
+        if is_ignored(top, rel):
+            raise Refused(f"{path}: is gitignored")
+        why = "new script (operator grant)"
+    else:
+        if not recorded_exec:
+            where = f"index={index_mode or 'untracked'}, HEAD={head_mode or '-'}"
+            raise Refused(f"{path}: git does not record it as 100755 ({where}); "
+                          "a new exec bit needs --new and an operator grant")
+        why = "restore (git records 100755)"
+
+    old = stat.S_IMODE(st.st_mode)
+    mode = old | ((old & 0o444) >> 2)
+    return path, old, mode, why, (st.st_dev, st.st_ino)
+
+
+def apply(path, mode, ident):
+    """chmod via an O_NOFOLLOW fd, and only if it is still the inode we checked."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != ident or not stat.S_ISREG(st.st_mode):
+            raise Refused(f"{path}: changed between check and chmod")
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def main(argv):
+    args = argv[1:]
+    new = False
+    if args and args[0] == "--new":
+        new, args = True, args[1:]
+    if not args or any(a.startswith("-") for a in args):
+        print(__doc__.split("\n\n")[1], file=sys.stderr)
+        return 2
+
+    try:
+        roots = agent_roots()
+        plan = [check(p, new, roots) for p in args]
+    except Refused as e:
+        print(f"refused: {e} (nothing changed)", file=sys.stderr)
+        return 1
+
+    syslog.openlog(TAG)
+    for path, old, mode, why, ident in plan:
+        if mode == old:
+            print(f"ok      {path} already {old:04o}")
+            continue
+        try:
+            apply(path, mode, ident)
+        except (Refused, OSError) as e:
+            print(f"refused: {e}", file=sys.stderr)
+            return 1
+        msg = f"{path} {old:04o} -> {mode:04o} [{why}] uid={os.getuid()}"
+        syslog.syslog(syslog.LOG_NOTICE, msg)
+        print(f"changed {msg}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

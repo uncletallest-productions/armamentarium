@@ -108,6 +108,18 @@
       "argv": ["ping", "-c", "{int}"],
       "options": {"-W": "{int}"},
       "args": ["{host}"]
+    },
+    "restore-exec": {
+      "mode": "always",
+      "description": "Put back a dropped +x on a #! file git already records as 100755. bin/arma-restore-exec enforces the bounds; set its ROOT_NAME to the root named here",
+      "argv": ["/usr/local/bin/arma-restore-exec"],
+      "args": ["{file:repos-write...}"]
+    },
+    "restore-exec-new": {
+      "mode": "elevated",
+      "description": "+x on a NEW #! script git doesn't record as 100755 yet; one operator grant per use",
+      "argv": ["/usr/local/bin/arma-restore-exec", "--new"],
+      "args": ["{file:repos-write...}"]
     }
   }
 }

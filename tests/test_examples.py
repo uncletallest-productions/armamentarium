@@ -63,6 +63,17 @@ class TestExecExample(unittest.TestCase):
         for bad in ([repo], ["."], ["-A"], ["-p", repo + "/a.py"], []):
             self.assertFalse(decide(add + bad, "anyhost", self.policy, []).allowed, bad)
 
+    def test_restore_exec_rules(self):
+        repo = str(self.repo)
+        (self.repo / "t.sh").write_text("#!/bin/sh\n")
+        tool = "/usr/local/bin/arma-restore-exec"
+        self.assertTrue(decide([tool, repo + "/t.sh"], "anyhost", self.policy, []).allowed)
+        for bad in ([repo], ["-x"], ["/etc/passwd"], []):
+            self.assertFalse(decide([tool] + bad, "anyhost", self.policy, []).allowed, bad)
+        d = decide([tool, "--new", repo + "/t.sh"], "anyhost", self.policy, [])
+        self.assertFalse(d.allowed)
+        self.assertIn("arma-elevate exec restore-exec-new", d.hint)
+
     def test_example_sets_agent_identity(self):
         self.assertEqual(self.policy.git_identity["name"], "Cognate (armamentarium)")
 
