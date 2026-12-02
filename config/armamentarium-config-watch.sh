@@ -4,79 +4,107 @@
 # `armamentarium config capture` (config_sync.py) is deliberately a plain,
 # explicit, scriptable verb — nothing in it watches anything. This script is
 # the separate, optional wrapper that makes capture automatic: it watches the
-# directories holding this host's tracked.txt paths and calls `armamentarium
-# config capture` whenever one of them changes.
+# directories holding this host's tracked files and calls `armamentarium
+# config capture` after one of them changes.
 #
 # WHY NOT a systemd .path unit with PathModified=: tried first, and it's
 # broken for this class of file. Every writer worth trusting here (labwc,
 # kanshi, this project's own atomic-write helpers) writes via temp-file +
 # rename, which the kernel reports as IN_MOVE_SELF on the OLD inode, not
-# IN_MODIFY — so PathModified= silently never fires. Diagnosed by a parallel
-# Dom1 session, 2026-08-28, logged in domain1-arma-fleet-capture-deploy.md.
-# The fix: watch the *directory* for close_write/moved_to/create and filter
-# by filename, which is what this script does via inotifywait.
+# IN_MODIFY — so PathModified= silently never fires. So this watches the
+# *directories* for close_write/moved_to/create and filters by filename.
 #
-# Requires: inotify-tools (inotifywait). NOT currently in
-# fleet-offline-repo's base-system.txt fragment — needs adding there
-# (flagged as an open item; can't edit that fragment directly, its mount is
-# read-only from every client this session has).
+# Capture is a full, hash-based scan ("event = hint, full scan = truth"), so a
+# burst of events needs only one capture, run after the burst settles.
 #
-# Usage: armamentarium-config-watch.sh   (run under systemd, see the
-# matching .service unit — Type=simple, Restart=always)
+# Environment (all optional):
+#   ARMA_BIN            the armamentarium CLI. Default: the venv's binary, then
+#                       PATH. The venv comes first because ~/bin and ~/.local/bin
+#                       are user-writable, and a PATH lookup could find a shadow.
+#   ARMA_FLEET_ROOT     the fleet-config store, passed through to capture. Needed
+#                       on a host without ~/Datasets/Profectionis (e.g. the server
+#                       that exports it).
+#   ARMA_WATCH_DEBOUNCE seconds to let a burst settle before capturing (default 2).
+#
+# Exit 78 (EX_CONFIG) = misconfigured; the unit sets RestartPreventExitStatus=78
+# so systemd doesn't restart it every few seconds forever. Exit 0 after the
+# tracked list itself changes, so Restart=always relaunches with the new list.
+#
+# Requires: inotify-tools (inotifywait).
 
 set -euo pipefail
 
-# Store location -- same resolution order as config_sync.resolve_store_root()
-# (2026-09-11: store moving to ~/Datasets/Profectionis/fleet-config; no fallback
-# to the legacy Continuatus store once a host has the Profectionis mountpoint).
-resolve_store_root() {
-  if [ -n "${ARMA_FLEET_ROOT:-}" ]; then echo "$ARMA_FLEET_ROOT"; return; fi
-  if [ -d "${HOME}/Datasets/Profectionis" ]; then echo "${HOME}/Datasets/Profectionis/fleet-config"; return; fi
-  for legacy in "${HOME}/Datasets/Continuatus/arma-fleet" "${HOME}/Datasets/Cubicles/Continuatus/arma-fleet"; do
-    if [ -d "${legacy}/config" ]; then echo "$legacy"; return; fi
-  done
-  echo "${HOME}/Datasets/Profectionis/fleet-config"
+TRACKED_FILE="${HOME}/.config/armamentarium/tracked.txt"   # authoritative (config_sync.py, 2026-11-24)
+DEBOUNCE="${ARMA_WATCH_DEBOUNCE:-2}"
+
+die_config() { echo "config error: $*" >&2; exit 78; }
+
+resolve_arma() {
+  if [ -n "${ARMA_BIN:-}" ]; then
+    [ -x "$ARMA_BIN" ] || die_config "ARMA_BIN=$ARMA_BIN is not executable"
+    echo "$ARMA_BIN"; return
+  fi
+  local venv="${HOME}/.venvs/armamentarium/bin/armamentarium"
+  if [ -x "$venv" ]; then echo "$venv"; return; fi
+  command -v armamentarium || die_config "armamentarium not found (set ARMA_BIN)"
 }
-STORE_ROOT="$(resolve_store_root)"
-TRACKED_FILE="${STORE_ROOT}/config/$(hostname -s)/tracked.txt"
-DEBOUNCE_SECONDS=2
 
-if [ ! -f "$TRACKED_FILE" ]; then
-  echo "no tracked.txt at $TRACKED_FILE — nothing to watch, exiting" >&2
-  exit 1
-fi
+command -v inotifywait >/dev/null || die_config "inotifywait missing: apt install inotify-tools"
+ARMA="$(resolve_arma)"
+[ -f "$TRACKED_FILE" ] || die_config "no tracked list at $TRACKED_FILE"
 
-# Build the set of watched files (absolute) and their parent directories
-# (deduped — inotify watches directories, not individual files).
+# Tracked paths are relative to ~/.config. Watch each one's parent directory
+# (inotify watches directories, not files). No -r: recursion on e.g. ~/.config/Claude
+# would watch every session directory for nothing.
 mapfile -t TRACKED < <(grep -vE '^\s*(#|$)' "$TRACKED_FILE" | sed "s|^|${HOME}/.config/|")
+[ "${#TRACKED[@]}" -gt 0 ] || die_config "$TRACKED_FILE lists nothing"
+
 declare -A WATCH_DIRS
+WATCH_DIRS["$(dirname "$TRACKED_FILE")"]=1          # notice edits to the list itself
 for f in "${TRACKED[@]}"; do
-  WATCH_DIRS["$(dirname "$f")"]=1
+  d="$(dirname "$f")"
+  if [ -d "$d" ]; then WATCH_DIRS["$d"]=1
+  else echo "skip (no such directory yet): $d" >&2
+  fi
 done
 
-if [ "${#WATCH_DIRS[@]}" -eq 0 ]; then
-  echo "tracked.txt is empty — nothing to watch, exiting" >&2
-  exit 1
-fi
+is_tracked() {
+  local p="$1" f
+  for f in "${TRACKED[@]}"; do [ "$p" = "$f" ] && return 0; done
+  return 1
+}
 
+capture() {
+  echo "capturing ($ARMA config capture)"
+  "$ARMA" config capture || echo "capture failed; will retry on the next change" >&2
+}
+
+echo "arma: $ARMA"
+echo "store: ${ARMA_FLEET_ROOT:-default resolution}"
 echo "watching ${#WATCH_DIRS[@]} director(y|ies) for ${#TRACKED[@]} tracked file(s)"
 
-last_run=0
-inotifywait -m -r -e close_write -e moved_to -e create --format '%w%f' "${!WATCH_DIRS[@]}" |
+# One capture at start: catches anything changed while the watcher wasn't running.
+capture
+
+# Process substitution, not a pipe: the loop must run in this shell so `exit`
+# ends the script (systemd then reaps inotifywait with the rest of the cgroup).
 while read -r changed; do
-  # Only react if the changed path is actually one we track.
-  match=0
-  for f in "${TRACKED[@]}"; do
-    [ "$changed" = "$f" ] && match=1 && break
-  done
-  [ "$match" -eq 1 ] || continue
-
-  now=$(date +%s)
-  if [ $((now - last_run)) -lt "$DEBOUNCE_SECONDS" ]; then
-    continue  # coalesce rapid-fire writes (editors often touch a file twice)
+  if [ "$changed" = "$TRACKED_FILE" ]; then
+    echo "tracked list changed; exiting so systemd restarts with the new list"
+    exit 0
   fi
-  last_run=$now
+  is_tracked "$changed" || continue
 
-  echo "change detected: $changed — capturing"
-  armamentarium config capture || echo "capture failed, will retry on next change" >&2
-done
+  # Let the burst settle, drain whatever else arrived, then capture once.
+  relist=0
+  sleep "$DEBOUNCE"
+  while read -r -t 0.2 more; do
+    [ "$more" = "$TRACKED_FILE" ] && relist=1
+  done
+  echo "change detected: $changed"
+  capture
+  if [ "$relist" -eq 1 ]; then
+    echo "tracked list changed; exiting so systemd restarts with the new list"
+    exit 0
+  fi
+done < <(inotifywait -m -q -e close_write -e moved_to -e create --format '%w%f' "${!WATCH_DIRS[@]}")

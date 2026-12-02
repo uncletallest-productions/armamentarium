@@ -1,15 +1,24 @@
 [Unit]
-Description=armamentarium config capture — automatic layer over the explicit capture verb
-After=graphical-session.target
+Description=armamentarium: capture tracked ~/.config files when they change
+Documentation=file://%h/.local/libexec/armamentarium/armamentarium-config-watch.sh
 
 [Service]
 Type=simple
-# Adjust the path if armamentarium-config-watch.sh isn't deployed to this
-# location on your host — this assumes the armamentarium repo's config/ dir
-# is copied to ~/bin/armamentarium/config/ the way stoa-hubs helpers are.
-ExecStart=%h/bin/armamentarium/config/armamentarium-config-watch.sh
+# Install the script to local disk, not a path on a network mount:
+#   install -D -m 0755 config/armamentarium-config-watch.sh \
+#     ~/.local/libexec/armamentarium/armamentarium-config-watch.sh
+ExecStart=%h/.local/libexec/armamentarium/armamentarium-config-watch.sh
+Environment=ARMA_BIN=%h/.venvs/armamentarium/bin/armamentarium
+# A host without ~/Datasets/Profectionis (the server that exports it) names the
+# store directly. Put it in a drop-in (systemctl --user edit ...), e.g.:
+#   [Service]
+#   Environment=ARMA_FLEET_ROOT=/srv/Reliquary/Mechanicum/Profectionis/fleet-config
 Restart=always
 RestartSec=5
+# 78 = misconfigured (no tracked list, no inotifywait, no CLI): don't loop.
+RestartPreventExitStatus=78
 
 [Install]
-WantedBy=graphical-session.target
+# Not graphical-session.target: compositors like labwc may never start it, and a
+# headless server has no graphical session at all.
+WantedBy=default.target
