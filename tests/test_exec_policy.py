@@ -59,13 +59,15 @@ class Base(unittest.TestCase):
         p.chmod(0o644)   # independent of the caller's umask (002 makes it group-writable)
         return load_policy(p)
 
-    def ok(self, argv, host=HOST, grants=()):
-        d = decide(argv, host, self.policy, list(grants))
+    # `local` = the host the policy is evaluated on. Defaults to the target itself, i.e. a
+    # local call; pass local=HOST with another host to test a remote call from HOST.
+    def ok(self, argv, host=HOST, grants=(), local=None):
+        d = decide(argv, host, self.policy, list(grants), local=local or host)
         self.assertTrue(d.allowed, d.message())
         return d
 
-    def no(self, argv, host=HOST, grants=(), contains=None):
-        d = decide(argv, host, self.policy, list(grants))
+    def no(self, argv, host=HOST, grants=(), contains=None, local=None):
+        d = decide(argv, host, self.policy, list(grants), local=local or host)
         self.assertFalse(d.allowed, f"unexpectedly allowed: {argv} -> {d.reason}")
         if contains:
             self.assertIn(contains, d.message())
@@ -144,11 +146,25 @@ class MatchTests(Base):
             "show": {"mode": "always", "argv": ["git", "show"], "args": ["{ref}"]},
             "zget": {"mode": "always", "argv": ["zfs", "get"], "args": ["{name}", "{dataset}"]}}})
         for r in ("HEAD~1", "main..feature", "HEAD@{1}", "v1.0^", "origin/main"):
-            self.assertTrue(decide(["git", "show", r], HOST, pol, []).allowed, r)
-        self.assertFalse(decide(["git", "show", "HEAD;id"], HOST, pol, []).allowed)
+            self.assertTrue(decide(["git", "show", r], HOST, pol, [], local=HOST).allowed, r)
+        self.assertFalse(decide(["git", "show", "HEAD;id"], HOST, pol, [], local=HOST).allowed)
         self.assertTrue(decide(["zfs", "get", "compression", "reliquary/Substratum@daily"],
-                               HOST, pol, []).allowed)
-        self.assertFalse(decide(["zfs", "get", "all", "/reliquary"], HOST, pol, []).allowed)
+                               HOST, pol, [], local=HOST).allowed)
+        self.assertFalse(decide(["zfs", "get", "all", "/reliquary"], HOST, pol, [], local=HOST).allowed)
+
+    def test_columns_type(self):
+        pol = self.make({"version": 1, "rules": {
+            "zlist": {"mode": "always", "argv": ["zfs", "list"],
+                      "options": {"-o": "{columns}", "-t": "{columns}", "-H": None},
+                      "args": ["{dataset?}"]}}})
+        good = (["-o", "name,used,refer,mountpoint"], ["-t", "snapshot,filesystem"],
+                ["-o", "name", "-H"], ["-o", "com.sun:auto-snapshot"])
+        for opts in good:
+            self.assertTrue(decide(["zfs", "list", *opts], HOST, pol, [], local=HOST).allowed, opts)
+        for bad in ("name, used", "name,,used", ",name", "name,-H", "name;id", "name,used,",
+                    "-name", "na me", ",".join(["a"] * 33)):
+            self.assertFalse(decide(["zfs", "list", "-o", bad], HOST, pol, [], local=HOST).allowed,
+                             bad)
 
     def test_unknown_program(self):
         self.no(["rm", "-rf", "/"], contains="no rule runs 'rm'")
@@ -178,7 +194,7 @@ class PathTests(Base):
         home = os.path.expanduser("~")
         pol = self.make({"version": 1, "roots": {"h": [home]},
                          "rules": {"ls": {"mode": "always", "argv": ["ls"], "args": ["{path:h}"]}}})
-        d = decide(["ls", "~"], HOST, pol, [])
+        d = decide(["ls", "~"], HOST, pol, [], local=HOST)
         self.assertTrue(d.allowed, d.message())
         self.assertEqual(d.run_argv, ["ls", os.path.realpath(home)])
 
@@ -226,12 +242,26 @@ class GrantTests(Base):
         self.no(["git", "-C", self.repo, "push", "--force"], grants=[self.grant()])
 
     def test_hint_names_remote_host(self):
-        d = self.no(["git", "-C", self.repo, "push"], host="some-remote")
+        self.policy.rules["git-push"].hosts = ["*", "some-remote"]
+        d = self.no(["git", "-C", self.repo, "push"], host="some-remote", local=HOST)
         self.assertIn("arma-elevate exec git-push some-remote", d.hint)
 
     def test_hosts_restriction(self):
         self.ok(["zpool", "status"], host="haphaestus")
+        self.ok(["zpool", "status"], host="haphaestus", local=HOST)   # named: reachable remotely
         self.no(["zpool", "status"], host="hecate", contains="does not apply on hecate")
+
+    def test_star_is_this_host_only(self):
+        # 2026-11-30 proposal 1: '*' never reaches another host; remote needs the host named
+        self.ok(["resolvectl", "query", "example.org"])
+        self.no(["resolvectl", "query", "example.org"], host="haphaestus", local=HOST,
+                contains="'*' means this host only")
+
+    def test_named_remote_plus_star(self):
+        self.policy.rules["resolve"].hosts = ["*", "haphaestus"]
+        self.ok(["resolvectl", "query", "example.org"])                       # here
+        self.ok(["resolvectl", "query", "example.org"], host="haphaestus", local=HOST)
+        self.no(["resolvectl", "query", "example.org"], host="sisyphus", local=HOST)
 
     def test_nearest_rule_message(self):
         d = self.no(["git", "-C", self.repo, "log", "--stat"])
@@ -269,6 +299,14 @@ class ValidationTests(Base):
         self.assertIn("world-writable", str(cm.exception))
         p.chmod(0o644)
         load_policy(p)
+
+    @unittest.skipIf(os.geteuid() == 0, "needs a non-root owner to prove root is required")
+    def test_owners_root_only(self):
+        # the remote shim loads with owners={0}: a policy its own (cognate) account owns is refused
+        p = self.root / "exec.json"
+        with self.assertRaisesRegex(PolicyError, "not owned by root"):
+            load_policy(p, owners={0})
+        self.assertTrue(load_policy(p, owners={os.geteuid()}).rules)
 
     def test_unknown_key(self):
         self.bad({"r": {"argv": ["ls"], "opitons": {}}}, contains="opitons")

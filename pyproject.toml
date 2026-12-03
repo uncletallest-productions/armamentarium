@@ -22,6 +22,9 @@ dependencies = [
 armamentarium-fs = "armamentarium.mcp_router.server:main"
 armamentarium = "armamentarium.cli:main"
 arma = "armamentarium.cli:main"   # short alias: same CLI, easier to type
+# remote exec target side: the forced command of the cognate key (stdlib only; installs with
+# --no-deps into a root-owned venv). See armamentarium/exec_shim.py.
+arma-exec-shim = "armamentarium.exec_shim:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=7.0"]

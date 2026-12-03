@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "_notes": [
+    "TARGET-side policy for remote arma_exec: install root-owned as /etc/arma-exec/exec.json (dir 0755, file 0644, both root:root).",
+    "The shim refuses a policy, or a policy directory, that root doesn't own or that is group/world-writable.",
+    "This is the ONLY gate on the target: whatever the caller's exec.json says, nothing runs here unless a rule below matches.",
+    "'*' here means this host (the target). Everything runs as the unprivileged cognate account; there are no grants on the target in v0, so 'elevated' rules never run.",
+    "ZFS reads need no root on OpenZFS: list, get, holds and pool status work for any user. Nothing here can create, destroy, roll back, send or set.",
+    "Keep path slots out of remote rules for now: the caller refuses them (it can't check paths on another host's disks)."
+  ],
+  "rules": {
+    "zfs-version": {
+      "mode": "always",
+      "description": "OpenZFS userland and kernel-module versions (a mismatch is worth flagging)",
+      "argv": ["zfs", "version"]
+    },
+    "zfs-list": {
+      "mode": "always",
+      "description": "Datasets and snapshots, with chosen columns",
+      "argv": ["zfs", "list"],
+      "options": {"-r": null, "-H": null, "-p": null, "-d": "{int}",
+                  "-t": "{columns}", "-o": "{columns}", "-s": "{columns}", "-S": "{columns}"},
+      "args": ["{dataset?}"]
+    },
+    "zfs-get": {
+      "mode": "always",
+      "description": "Selected properties of a dataset or snapshot",
+      "argv": ["zfs", "get"],
+      "options": {"-r": null, "-H": null, "-p": null, "-d": "{int}",
+                  "-t": "{columns}", "-o": "{columns}"},
+      "args": ["{columns}", "{dataset?}"]
+    },
+    "zfs-holds": {
+      "mode": "always",
+      "description": "Holds on a snapshot (a held snapshot can't be destroyed)",
+      "argv": ["zfs", "holds"],
+      "options": {"-r": null, "-H": null, "-p": null},
+      "args": ["{dataset}"]
+    },
+    "zpool-status": {
+      "mode": "always",
+      "description": "Pool health and capacity",
+      "argv": ["zpool", "status|list"],
+      "options": {"-v": null, "-x": null, "-P": null, "-H": null, "-p": null},
+      "args": ["{dataset?}"]
+    },
+    "uptime": {
+      "mode": "always",
+      "description": "Liveness",
+      "argv": ["uptime"]
+    }
+  }
+}

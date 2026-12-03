@@ -53,6 +53,7 @@ metacharacters -- though argv is never handed to a shell anyway):
   word  [A-Za-z0-9_-]         unit  systemd unit name (name chars + optional .suffix)
   host  hostname label/FQDN   time  journalctl-style time: [A-Za-z0-9 :._+-], <=40 chars
   ref   git revision (HEAD~1, a..b, HEAD@{1})   dataset  zfs pool/fs[@snap]
+  columns  comma list of property names (zfs -o name,used; -t snapshot,filesystem)
   text  free text <=4096, no control chars except tab/newline (commit messages)
   path:ROOT  realpath'd (unless the root says resolve:false), then must equal or sit under a
              path matching one of the root's glob patterns. Symlink escapes resolve OUT of the
@@ -69,6 +70,12 @@ commits are then labelled as such in every repo, whatever that repo's user.name 
 Per-rule fields: mode always|elevated (default elevated -- safe default), sudo (bool),
 hosts (["*"] default), timeout (s, default 30), max_output (bytes, default 262144),
 description (free text, shown in refusals and the future GUI).
+
+HOSTS: ``"*"`` means THIS host only, never a remote one (decided 2026-11-30, proposal 1: rules
+written when ``*`` meant "here" must not all reach the fleet the day remote exec ships). A rule
+reaches another host only if it names it: ``"hosts": ["*", "haphaestus"]``. The target re-checks
+every call against its own root-owned policy (exec_shim), so naming a host here is necessary,
+never sufficient.
 
 Design + decisions: Substrate dom1/context/blocks/domain1-arma-exec.md.
 """
@@ -97,12 +104,15 @@ TYPES = {
     "ref": re.compile(r"^[A-Za-z0-9._/@^~{}:+][A-Za-z0-9._/@^~{}:+-]{0,199}$"),
     # zfs/zpool dataset or snapshot: pool/a/b, pool/a@snap. Never starts with '-' or '/'.
     "dataset": re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,254}$"),
+    # comma-separated property / column / type names: zfs list -o name,used,refer;
+    # zfs list -t snapshot,filesystem; zfs get used,compression. No spaces, no leading '-'.
+    "columns": re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,63}(,[A-Za-z][A-Za-z0-9_.:-]{0,63}){0,31}$"),
     # free text (commit messages). Safe only because argv never meets a shell; still no
     # control chars beyond \t \n, and a leading '-' is impossible here anyway (it would be
     # parsed as an option first).
     "text": re.compile(r"^[^\x00-\x08\x0b-\x1f\x7f]{1,4096}$"),
 }
-PLACEHOLDER = re.compile(r"^\{(int|name|word|unit|host|time|text|ref|dataset)(\?)?\}$"
+PLACEHOLDER = re.compile(r"^\{(int|name|word|unit|host|time|text|ref|dataset|columns)(\?)?\}$"
                          r"|^\{(path|file):([A-Za-z0-9_-]+)(\.\.\.)?\}$")
 RULE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 RULE_KEYS = {"mode", "argv", "options", "args", "sudo", "hosts", "timeout", "max_output",
@@ -137,8 +147,11 @@ class Rule:
     max_output: int
     description: str = ""
 
-    def applies_to(self, host: str) -> bool:
-        return "*" in self.hosts or host in self.hosts
+    def applies_to(self, host: str, local: Optional[str] = None) -> bool:
+        """``*`` covers the local host only; any other host must be named."""
+        if host in self.hosts:
+            return True
+        return "*" in self.hosts and host == (local or _this_host())
 
 
 @dataclass
@@ -164,13 +177,17 @@ def _check_spec(spec: str, roots: Dict[str, dict], where: str, variadic_ok: bool
                               f"positional argument")
 
 
-def load_policy(path: Optional[Path] = None) -> Policy:
+def load_policy(path: Optional[Path] = None, owners: Optional[set] = None) -> Policy:
     """Parse and validate exec.json. Any defect raises PolicyError (fail closed).
 
     Validation is strict on purpose: an unknown key is refused rather than ignored, so a typo
     like ``"opitons"`` cannot silently produce a rule with NO option restrictions... (it would
     produce one that allows no options at all, which is safe, but the operator meant something
     else and should be told).
+
+    ``owners``: uids allowed to own the file. Default: the user running this process (the
+    router's own policy). The remote shim passes ``{0}``: its policy is root-owned, so the
+    ``cognate`` account it runs as can't edit it.
     """
     p = Path(path) if path else EXEC_PATH
     try:
@@ -179,8 +196,10 @@ def load_policy(path: Optional[Path] = None) -> Policy:
         raise PolicyError(f"no exec policy at {p}: nothing may run until the operator writes one")
     except OSError as exc:
         raise PolicyError(f"exec policy {p} unreadable: {exc}") from exc
-    if st.st_uid != os.geteuid():
-        raise PolicyError(f"exec policy {p} is not owned by the user running the router; refusing")
+    trusted = owners if owners is not None else {os.geteuid()}
+    if st.st_uid not in trusted:
+        who = "root" if trusted == {0} else "the user running the router"
+        raise PolicyError(f"exec policy {p} is not owned by {who}; refusing")
     if st.st_mode & 0o022:
         raise PolicyError(f"exec policy {p} is group/world-writable (mode {st.st_mode & 0o777:o}); "
                           f"refusing. Fix: chmod 0644 {p}")
@@ -460,7 +479,7 @@ def _active_exec_grant(rule: str, host: str, grants: List[dict], now: float) -> 
 
 
 def decide(argv: List[str], host: str, policy: Policy, grants: List[dict],
-           now: Optional[float] = None) -> Decision:
+           now: Optional[float] = None, local: Optional[str] = None) -> Decision:
     """The one entry point: may ``argv`` run on ``host`` right now? Always explains why.
 
     A rule that matches but is elevated with no active grant is a REFUSAL with a hint -- never
@@ -469,6 +488,7 @@ def decide(argv: List[str], host: str, policy: Policy, grants: List[dict],
     """
     now = time.time() if now is None else now
     host = host.lower()
+    local = (local or _this_host()).lower()
     if not argv or not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
         return Decision(False, "refused: argv must be a non-empty list of strings")
     if any("\x00" in a for a in argv):
@@ -487,14 +507,17 @@ def decide(argv: List[str], host: str, policy: Policy, grants: List[dict],
             if nearest is None or nm.depth > nearest[0]:
                 nearest = (nm.depth, rule, nm.why)
             continue
-        (matched if rule.applies_to(host) else wrong_host).append(rule)
+        (matched if rule.applies_to(host, local) else wrong_host).append(rule)
 
     shown = " ".join(argv)
     if not matched:
         if wrong_host:
             r = wrong_host[0]
+            star = (" ('*' means this host only; a remote host must be named)"
+                    if host != local and "*" in r.hosts else "")
             return Decision(False, f"refused: `{shown}` matches rule {r.name!r}, which does not "
-                                   f"apply on {host} (hosts: {', '.join(r.hosts)})", rule=r.name)
+                                   f"apply on {host} (hosts: {', '.join(r.hosts)}){star}",
+                            rule=r.name)
         if nearest:
             _, r, why = nearest
             return Decision(False, f"refused: `{shown}` matches no rule. Nearest is {r.name!r}: "
@@ -515,7 +538,7 @@ def decide(argv: List[str], host: str, policy: Policy, grants: List[dict],
                             timeout=rule.timeout, max_output=rule.max_output, grant=g,
                             run_argv=run_for[rule.name])
     r = matched[0]
-    host_arg = "" if host == _this_host() else f" {host}"
+    host_arg = "" if host == local else f" {host}"
     return Decision(False, f"refused: `{shown}` needs rule {r.name!r}, which requires the "
                            f"operator's approval and there is no active grant for it on {host}",
                     rule=r.name, mode="elevated",

@@ -340,7 +340,9 @@ async def arma_exec(params: ExecInput) -> str:
     Args:
         params (ExecInput):
             - argv (list[str]): program and arguments, one list element each
-            - host (str|None): omit for this host
+            - host (str|None): omit for this host. Another host runs only rules
+              that name it, and that host's own shim re-checks every call
+              (remote exec v0: always rules only)
 
     Returns:
         str: JSON {"allowed", "reason", "rule", "exit_code", "stdout", "stderr",

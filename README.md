@@ -112,9 +112,10 @@ armamentarium enforces policy at the **tool boundary**. The rules:
   armamentarium as the narrow door you want everything to go through.
 - **Not multi-user.** One operator per machine. Grants are local to the host they're
   made on.
-- **Not remote, yet.** `arma_exec` runs on the local host only. A `host` argument exists,
-  but remote execution (a dedicated user plus a forced-command shim on each target)
-  isn't built yet.
+- **Remote, but only for reads (v0).** `arma_exec` with `host` runs `always` rules on
+  another machine through a dedicated `cognate` account and a forced-command shim that
+  re-checks every call against that machine's own root-owned policy. No remote grants,
+  no sudo, no path arguments yet. See [Remote hosts](#remote-hosts-v0).
 
 ---
 
@@ -302,6 +303,47 @@ eval "$(~/.venvs/armamentarium/bin/python -m armamentarium.session_env)"
 `dbus-run-session`, which gives it a private bus separate from systemd's. Starting the
 compositor without that wrapper is usually the fix.)
 
+### Remote hosts (v0)
+
+`arma_exec(argv, host="nas")` runs a command on another machine over ssh. Three things must
+all agree before anything runs there:
+
+1. **The caller's rule names the host.** `"hosts": ["*"]` means *this machine only*; a rule
+   reaches another one only as `"hosts": ["*", "nas"]`. Turning remote on doesn't widen
+   every existing rule.
+2. **The caller only sends what v0 allows:** `always` rules, no `sudo`, no `{path:}` /
+   `{file:}` slots (those would be checked against the caller's disks, not the target's).
+3. **The target's own policy allows it.** On the target, the key is a forced command:
+
+   ```
+   # ~cognate/.ssh/authorized_keys (root-owned, so the account can't add keys)
+   restrict,command="/opt/armamentarium/bin/arma-exec-shim",from="192.0.2.20,100.64.0.20" ssh-ed25519 AAAA... cognate@caller
+   ```
+
+   The shim reads the request from `SSH_ORIGINAL_COMMAND` (`{"v":1,"argv":[...]}`),
+   matches it against `/etc/arma-exec/exec.json` (root-owned; it refuses anything else),
+   runs it with the same hardening as a local call, as the unprivileged `cognate` user, and
+   answers with one JSON result. Editing the caller's policy, or using the key by hand,
+   gets exactly what the target allows. `config/arma-exec.example.json` is a read-only
+   ZFS set.
+
+The ssh call is fixed: the dedicated key (`~/.ssh/cognate_ed25519`) only, batch mode, no
+agent or port forwarding, no connection sharing, a 10-second connect timeout, and the host
+after `--`. Your `~/.ssh/config` still decides how to reach the host (aliases, proxies).
+An asleep or offline machine comes back as *unreachable*, not as a failure of the command.
+
+Target setup (as root on the target):
+
+```bash
+adduser --system --group --home /var/lib/cognate --shell /bin/sh cognate
+install -d -o root -g root -m 0755 /var/lib/cognate/.ssh
+# put the restricted key line above into /var/lib/cognate/.ssh/authorized_keys, mode 0644
+python3 -m venv /opt/armamentarium
+/opt/armamentarium/bin/pip install --no-deps <armamentarium source>   # shim is stdlib only
+install -d -o root -g root -m 0755 /etc/arma-exec
+install -o root -g root -m 0644 config/arma-exec.example.json /etc/arma-exec/exec.json
+```
+
 ---
 
 ## Grants: `arma-elevate` / `arma-revoke`
@@ -420,7 +462,8 @@ cd ~/src/armamentarium
 Run the tests as a **non-root** user. They use real subprocesses in temp directories (git
 repos, unix sockets) and play attacker against the policy, grant, and deploy code: hostile
 argv, symlink and `..` escapes, planted git hooks and fsmonitor, a tampered config store,
-and more. There are about 175 tests, all stdlib `unittest`; no pytest needed.
+a fake ssh that runs the real remote shim, and more. There are about 225 tests, all stdlib
+`unittest`; no pytest needed.
 
 ---
 
@@ -431,7 +474,9 @@ armamentarium/
   armamentarium/
     cli.py           # `arma ...` entry point
     exec_policy.py   # exec.json loader + matcher (pure; decides, runs nothing)
-    exec_runner.py   # runs an allowed argv: fixed PATH, minimal env, git hardening, logging
+    exec_runner.py   # runs an allowed argv: fixed PATH, minimal env, git hardening, logging;
+                     # sends remote calls over ssh to the target's shim
+    exec_shim.py     # target side of remote exec (forced command; console script arma-exec-shim)
     session_env.py   # verified XDG_RUNTIME_DIR + session D-Bus discovery
     config_sync.py   # fleet config capture/diff/deploy/adopt/status + trust model
     dock.py          # session dock planning/applying
@@ -463,12 +508,12 @@ armamentarium/
 storage, tailnet).
 
 Done: the filesystem router with path grants; `arma_exec` with policy, grants, hardening
-and logging; session roaming with the checkout ledger; fleet config with the untrusted-store
+and logging; remote exec v0 (`always` rules over ssh to a forced-command shim); session roaming with the checkout ledger; fleet config with the untrusted-store
 deploy model; verified session-bus discovery.
 
 Not yet:
-- **Remote exec:** a per-host `cognate` user, a forced-command shim re-checking the policy
-  on the target, ssh transport.
+- **Remote exec beyond reads:** grants that land on the target, run-as other than
+  `cognate`, path arguments, and a heartbeat so an asleep host is skipped before ssh.
 - **Single-use grants:** `arma-elevate run <file>` with sha256 pinning.
 - **A sudoers generator** built from `exec.json`.
 - **A GUI** that explains rules, grants and history in plain language.

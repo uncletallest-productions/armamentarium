@@ -103,7 +103,7 @@ class RunnerTests(RunnerBase):
     def test_remote_refused(self):
         r = self.run_(["true"], host="definitely-not-" + ME)
         self.assertFalse(r.allowed)
-        self.assertIn("not built yet", r.reason)
+        self.assertIn("'*' means this host only", r.reason)
 
     def test_missing_policy_fails_closed(self):
         r = execute(["true"], policy_path=self.t / "none.json", grants=[])  # missing file
