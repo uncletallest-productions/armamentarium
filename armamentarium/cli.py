@@ -95,6 +95,14 @@ def cmd_dock(args: argparse.Namespace) -> int:
     return 0
 
 
+def _fmt_ms(ms) -> str:
+    """Local date+time of an epoch-ms stamp, or '?' (fixed width for the list columns)."""
+    import datetime
+    if not ms:
+        return "?".ljust(16)
+    return datetime.datetime.fromtimestamp(ms / 1000).strftime("%Y-%m-%d %H:%M")
+
+
 def cmd_list(args: argparse.Namespace) -> int:
     from .dock import (load_source_dirs, scan_sessions, local_device_dir, local_roots_config,
                        discover_all_roots, resolve_root_group, DockError as _DockError)
@@ -183,7 +191,8 @@ def cmd_list(args: argparse.Namespace) -> int:
     for s in sessions:
         kind = "task" if s["scheduled"] else "chat"
         dk = "docked" if s["docked"] else ("new" if s["docked"] is False else "?")
-        print(f"[{kind}] {dk:6} {s['session_id']}  {s['title']!r}  {s['folders']}")
+        when = _fmt_ms(s.get("last_activity_ms"))
+        print(f"[{kind}] {dk:6} {when}  {s['session_id']}  {s['title']!r}  {s['folders']}")
     return 0
 
 

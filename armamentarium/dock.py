@@ -216,13 +216,29 @@ def scan_sessions(dirs: List[str], account: Optional[str] = None,
             out.append({
                 "session_id": sid,
                 "title": data.get("title"),
+                # Newest-first ordering for the pickers (Jerry 12-03). Desktop's own
+                # lastActivityAt (epoch ms); the sidecar's mtime when it is missing.
+                "last_activity_ms": _last_activity_ms(data, sc),
                 "path": str(sess_dir),
                 "folders": data.get("userSelectedFolders") or [],
                 "scheduled": data.get("sessionType") == "scheduled" or bool(data.get("scheduledTaskId")),
                 "docked": docked,
                 "root": root or PRIMARY_ROOT_LABEL,
             })
+    # Most recent first. Dedup above already happened in `dirs` order (the roaming store
+    # first, so its fresher copy wins); sorting afterwards only changes presentation.
+    out.sort(key=lambda s: s["last_activity_ms"] or 0, reverse=True)
     return out
+
+
+def _last_activity_ms(data: dict, sidecar: Path) -> Optional[int]:
+    v = data.get("lastActivityAt")
+    if isinstance(v, (int, float)) and v > 0:
+        return int(v)
+    try:
+        return int(sidecar.stat().st_mtime * 1000)
+    except OSError:
+        return None
 
 
 # ------------------------------------------------------------------- local tree probe
