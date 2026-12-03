@@ -1,7 +1,7 @@
 """armamentarium.packages — below-decks package-state provider/consumer.
 
 First stub of the package-management surface scoped 2026-09-18: config/mount
-state already has a home (armamentarium.config_sync -> Profectionis/arma-fleet)
+state already has a home (armamentarium.config_sync -> Profectionis/fleet-config)
 and dataset/ZFS state has one (substrate-replay, stoa/storage), but package
 state (apt, Flatpak, Snap, AppImage) had no provider yet. Deliberately a
 top-level verb (`armamentarium packages <surface> <action>`), separate from
