@@ -438,7 +438,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     d = sub.add_parser("dock", help="port a chat session onto this machine (dry-run by default)")
-    d.add_argument("session", help="path to the source 'local_<uuid>' session directory")
+    d.add_argument("session", help="path to the source session directory (local_<uuid>/ or the short <8 hex>/ layout)")
     d.add_argument("--apply", action="store_true", help="actually perform the dock (default: dry-run)")
     d.add_argument("--path-map", action="append", metavar="OLD=NEW", default=[],
                    help="add/override a mount-root rewrite (repeatable)")
@@ -464,7 +464,7 @@ def build_parser() -> argparse.ArgumentParser:
     ds.set_defaults(func=cmd_desktop)
 
     ud = sub.add_parser("undock", help="flush a live session back to the shared store + release it")
-    ud.add_argument("session", help="path to the local 'local_<uuid>' session directory")
+    ud.add_argument("session", help="path to the local session directory (local_<uuid>/ or the short <8 hex>/ layout)")
     ud.add_argument("--remove-local", action="store_true", help="delete the local copy after flushing")
     ud.add_argument("--restart", action="store_true", help="stop Desktop before, start after (needs desktop.json)")
     ud.add_argument("--force", action="store_true", help="SIGKILL Desktop if graceful stop times out (with --restart)")

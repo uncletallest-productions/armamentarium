@@ -170,21 +170,23 @@ def try_checkout(session_id: str, force: bool = False, account: Optional[str] = 
 def undock(local_session_dir: str, remove_local: bool = False,
            account: Optional[str] = None) -> dict:
     """Flush a live local session back to the shared store and release its checkout."""
-    src = Path(local_session_dir).expanduser().resolve()
-    if not src.is_dir() or not src.name.startswith("local_"):
-        raise RoamingError(f"not a 'local_<uuid>' session directory: {local_session_dir}")
-    sid = src.name
-    sidecar = src.with_name(sid + ".json")
-    if not sidecar.exists():
-        raise RoamingError(f"sidecar not found next to session dir: {sidecar}")
+    try:
+        src, sidecar, sid = dock.resolve_session(local_session_dir)   # either folder layout
+    except DockError as e:
+        raise RoamingError(str(e)) from e
 
     base = _base(account, create=True)
     store = _store_dir(base)
     store.mkdir(parents=True, exist_ok=True)
-    dst = store / sid
+    dst = store / src.name                 # keep the folder name the sidecar's cwd uses
     dst_sidecar = store / (sid + ".json")
 
-    # Flush latest live state (overwrite the store copy).
+    # Flush latest live state (overwrite the store copy, in EITHER layout, so an older copy
+    # under the other folder name cannot shadow this one in `list`).
+    if dst_sidecar.exists():
+        old_dir = dock.session_dir_for(dst_sidecar)
+        if old_dir is not None and old_dir != dst:
+            shutil.rmtree(old_dir)
     if dst.exists():
         shutil.rmtree(dst)
     shutil.copytree(src, dst)

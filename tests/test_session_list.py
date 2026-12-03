@@ -73,6 +73,106 @@ class SessionListTest(unittest.TestCase):
         self.assertTrue(got[0]["path"].startswith(str(self.store)))
 
 
+class ShortFolderLayoutTest(unittest.TestCase):
+    """Desktop from ~2026-09 names a session's folder by the UUID's first 8 hex
+    (local_9dec3a5b-....json -> 9dec3a5b/). The sidecar is the identity; the folder name
+    is kept as found because the sidecar's cwd points at it."""
+
+    SID = "local_9dec3a5b-435c-45e1-bfdc-394ba8069d69"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.src = self.tmp / "src"; self.src.mkdir()
+        (self.src / "9dec3a5b").mkdir()
+        (self.src / "9dec3a5b" / "audit.jsonl").write_text("{}\n")
+        (self.src / f"{self.SID}.json").write_text(json.dumps({
+            "title": "short layout", "lastActivityAt": 5,
+            "cwd": "/x/local-agent-mode-sessions/" + "a" * 36 + "/" + "b" * 36 + "/9dec3a5b",
+            "userSelectedFolders": []}))
+        self._orig = dock.discover_local
+        dock.discover_local = lambda *a, **k: (_ for _ in ()).throw(dock.DockError("none"))
+
+    def tearDown(self):
+        dock.discover_local = self._orig
+
+    def test_listed(self):
+        got = dock.scan_sessions([str(self.src)])
+        self.assertEqual([s["session_id"] for s in got], [self.SID])
+        self.assertEqual(Path(got[0]["path"]).name, "9dec3a5b")
+
+    def test_resolve_short_folder(self):
+        d, sc, sid = dock.resolve_session(str(self.src / "9dec3a5b"))
+        self.assertEqual((d.name, sc.name, sid), ("9dec3a5b", f"{self.SID}.json", self.SID))
+
+    def test_resolve_full_folder_unchanged(self):
+        (self.src / "local_x").mkdir(); (self.src / "local_x.json").write_text("{}")
+        d, sc, sid = dock.resolve_session(str(self.src / "local_x"))
+        self.assertEqual((d.name, sid), ("local_x", "local_x"))
+
+    def test_ambiguous_short_folder_refused(self):
+        (self.src / "local_9dec3a5b-0000-0000-0000-000000000000.json").write_text("{}")
+        with self.assertRaises(dock.DockError):
+            dock.resolve_session(str(self.src / "9dec3a5b"))
+
+    def test_other_names_refused(self):
+        (self.src / "notes").mkdir()
+        with self.assertRaises(dock.DockError):
+            dock.resolve_session(str(self.src / "notes"))
+
+    def test_full_layout_preferred_when_both_exist(self):
+        (self.src / self.SID).mkdir()
+        self.assertEqual(dock.session_dir_for(self.src / f"{self.SID}.json").name, self.SID)
+
+    def _dock_env(self):
+        root = self.tmp / "root"
+        dock.discover_local = lambda *a, **k: ("a" * 36, "b" * 36)
+        orig = dock.resolve_root
+        dock.resolve_root = lambda r=None: root
+        self.addCleanup(lambda: setattr(dock, "resolve_root", orig))
+        return root / ("a" * 36) / ("b" * 36)
+
+    def test_dock_keeps_the_short_name(self):
+        dev = self._dock_env()
+        p = dock.build_plan(str(self.src / "9dec3a5b"), {})
+        self.assertEqual((p.session_id, p.dst_dir.name), (self.SID, "9dec3a5b"))
+        self.assertFalse(p.collision)
+        dock.apply_plan(p, {})
+        self.assertTrue((dev / "9dec3a5b" / "audit.jsonl").exists())
+        self.assertTrue((dev / f"{self.SID}.json").exists())
+        self.assertFalse((dev / self.SID).exists())
+
+    def test_dock_sees_a_copy_in_the_other_layout_as_a_collision(self):
+        dev = self._dock_env()
+        (dev / self.SID).mkdir(parents=True)               # already docked, old layout
+        (dev / f"{self.SID}.json").write_text("{}")
+        p = dock.build_plan(str(self.src / "9dec3a5b"), {})
+        self.assertTrue(p.collision)
+        with self.assertRaises(dock.DockError):
+            dock.apply_plan(p, {})
+        dock.apply_plan(p, {}, force=True)
+        self.assertFalse((dev / self.SID).exists(), "--force must not leave both layouts")
+        self.assertTrue((dev / "9dec3a5b").is_dir())
+
+    def test_undock_keeps_the_short_name_and_replaces_an_old_full_copy(self):
+        from armamentarium import roaming
+        store = self.tmp / "store"; store.mkdir()
+        (store / self.SID).mkdir()                         # stale copy, old layout
+        (store / f"{self.SID}.json").write_text("{}")
+        orig = (roaming._base, roaming._store_dir, roaming.checkin)
+        roaming._base = lambda account=None, create=False: self.tmp
+        roaming._store_dir = lambda base: store
+        roaming.checkin = lambda sid, account=None: None
+        try:
+            r = roaming.undock(str(self.src / "9dec3a5b"))
+        finally:
+            roaming._base, roaming._store_dir, roaming.checkin = orig
+        self.assertEqual(r["undocked"], self.SID)
+        self.assertTrue((store / "9dec3a5b" / "audit.jsonl").exists())
+        self.assertFalse((store / self.SID).exists(), "stale old-layout copy would shadow it")
+        self.assertEqual(json.loads((store / f"{self.SID}.json").read_text())["title"],
+                         "short layout")
+
+
 class CliFormatTest(unittest.TestCase):
     def test_fmt_ms(self):
         from armamentarium import cli

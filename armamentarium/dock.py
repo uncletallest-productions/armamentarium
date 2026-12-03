@@ -174,6 +174,45 @@ def resolve_root_group(group: str) -> List[Tuple[str, Path]]:
     return out
 
 
+# Session folder layouts. The sidecar is always `local_<uuid>.json`; its folder is either
+#   local_<uuid>/   (the original layout)
+#   <8 hex>/        (Desktop from ~2026-09: the UUID's first 8 hex; Desktop's own `cwd` names it)
+# The SIDECAR is the session's identity; the folder name is kept exactly as found, because
+# the sidecar's cwd points at it. Found 2026-12-03 (local_9dec3a5b-... -> 9dec3a5b/).
+SHORT_DIR_RE = re.compile(r"^[0-9a-f]{8}$")
+
+
+def session_dir_for(sidecar: Path) -> Optional[Path]:
+    """The folder belonging to a `local_<uuid>.json` sidecar, in either layout, or None."""
+    sid = sidecar.name[:-len(".json")]
+    full = sidecar.parent / sid
+    if full.is_dir():
+        return full
+    short = sidecar.parent / sid[len("local_"):len("local_") + 8]
+    return short if short.is_dir() else None
+
+
+def resolve_session(session_path: str) -> Tuple[Path, Path, str]:
+    """(folder, sidecar, session_id) for a session folder in either layout. Raises DockError
+    when it is neither layout, or a short folder does not map to exactly one sidecar."""
+    d = Path(session_path).expanduser().resolve()
+    if not d.is_dir():
+        raise DockError(f"not a session directory: {session_path}")
+    if d.name.startswith("local_"):
+        sidecar = d.with_name(d.name + ".json")
+    elif SHORT_DIR_RE.match(d.name):
+        hits = sorted(d.parent.glob(f"local_{d.name}-*.json"))
+        if len(hits) != 1:
+            raise DockError(f"short session folder {d.name}/ matches {len(hits)} sidecars "
+                            f"(need exactly 1): {[h.name for h in hits]}")
+        sidecar = hits[0]
+    else:
+        raise DockError(f"not a session directory (local_<uuid>/ or <8 hex>/): {session_path}")
+    if not sidecar.exists():
+        raise DockError(f"sidecar not found next to session dir: {sidecar}")
+    return d, sidecar, sidecar.name[:-len(".json")]
+
+
 def scan_sessions(dirs: List[str], account: Optional[str] = None,
                   device: Optional[str] = None, root: Optional[str] = None) -> List[dict]:
     """Enumerate `local_<uuid>` sessions under `dirs` with dock-relevant metadata.
@@ -202,8 +241,8 @@ def scan_sessions(dirs: List[str], account: Optional[str] = None,
             continue
         for sc in sorted(base.glob("local_*.json")):
             sid = sc.name[:-len(".json")]
-            sess_dir = base / sid
-            if not sess_dir.is_dir() or sid in seen:
+            sess_dir = session_dir_for(sc)
+            if sess_dir is None or sid in seen:
                 continue
             seen.add(sid)
             try:
@@ -212,7 +251,9 @@ def scan_sessions(dirs: List[str], account: Optional[str] = None,
                 continue
             docked = None
             if local_dev:
-                docked = (root_path / acct / local_dev / sid).exists()
+                # the sidecar name is the same in both layouts, so it is the reliable probe
+                dev_dir = root_path / acct / local_dev
+                docked = (dev_dir / f"{sid}.json").exists() or (dev_dir / sid).exists()
             out.append({
                 "session_id": sid,
                 "title": data.get("title"),
@@ -357,13 +398,7 @@ def build_plan(
     harness-only session where the real Claude Desktop app looks, which is
     almost certainly not what you want. Nothing infers this automatically;
     the caller (or --root on the CLI) has to say which tree."""
-    src_dir = Path(session_path).expanduser().resolve()
-    if not src_dir.is_dir() or not src_dir.name.startswith("local_"):
-        raise DockError(f"source must be a 'local_<uuid>' session directory: {session_path}")
-    session_id = src_dir.name
-    src_sidecar = src_dir.with_name(session_id + ".json")
-    if not src_sidecar.exists():
-        raise DockError(f"sidecar not found next to session dir: {src_sidecar}")
+    src_dir, src_sidecar, session_id = resolve_session(session_path)
 
     sidecar_text = src_sidecar.read_text()
     sidecar = json.loads(sidecar_text)
@@ -394,8 +429,11 @@ def build_plan(
 
     usf_after = [_apply_map(p, path_map) for p in usf_before]
 
-    dst_dir = root_path / acct / local_device / session_id
+    # Keep the folder name exactly as found (the sidecar's cwd names it).
+    dst_dir = root_path / acct / local_device / src_dir.name
     dst_sidecar = dst_dir.with_name(session_id + ".json")
+    # A copy in the OTHER layout also counts as already present (same sidecar name).
+    other = session_dir_for(dst_sidecar) if dst_sidecar.exists() else None
 
     # After rewrite, warn about any selected folder that still won't exist on this host.
     unmapped = [p for p in usf_after if not Path(p).exists()]
@@ -403,7 +441,8 @@ def build_plan(
     return DockPlan(
         session_id=session_id, title=title, src_dir=src_dir, src_sidecar=src_sidecar,
         account=acct, local_device=local_device, src_device=src_device,
-        dst_dir=dst_dir, dst_sidecar=dst_sidecar, collision=dst_dir.exists() or dst_sidecar.exists(),
+        dst_dir=dst_dir, dst_sidecar=dst_sidecar,
+        collision=dst_dir.exists() or dst_sidecar.exists() or other is not None,
         usf_before=usf_before, usf_after=usf_after, rewrites=rewrites,
         is_scheduled=is_scheduled, scheduled_task_id=scheduled_task_id, unmapped_stale=unmapped,
         root_label=root_label,
@@ -454,6 +493,10 @@ def apply_plan(p: DockPlan, path_map: Dict[str, str], force: bool = False,
     if p.collision and not force:
         raise DockError(f"session already present at {p.dst_dir} — pass --force to overwrite")
     if p.collision and force:
+        if p.dst_sidecar.exists():
+            other = session_dir_for(p.dst_sidecar)
+            if other is not None and other != p.dst_dir:
+                shutil.rmtree(other)
         if p.dst_dir.exists():
             shutil.rmtree(p.dst_dir)
         if p.dst_sidecar.exists():
