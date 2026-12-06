@@ -24,12 +24,17 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 import time
+from contextlib import asynccontextmanager
 from enum import Enum
+from io import TextIOWrapper
 from typing import List, Optional
 
+import anyio
 from pydantic import BaseModel, ConfigDict, Field
 from mcp.server.fastmcp import FastMCP
+from mcp.server.stdio import stdio_server
 
 from .config import load_config
 from .router import (
@@ -44,6 +49,121 @@ from .config import load_elevation, local_host
 from .. import exec_policy, exec_runner
 
 mcp = FastMCP("armamentarium_fs_mcp")
+
+# MCP 1.x validates every incoming request against a closed Pydantic union
+# before FastMCP's normal method dispatch runs.  An unknown method therefore
+# becomes -32602 (Invalid params), which prevents clients that probe a newer
+# method such as server/discover from cleanly falling back to initialize.
+# Keep this list limited to methods understood by the SDK version we support;
+# unsupported request methods are answered by the compatibility transport
+# below with the JSON-RPC-defined -32601 (Method not found).
+_SUPPORTED_MCP_METHODS = frozenset({
+    "initialize",
+    "ping",
+    "completion/complete",
+    "logging/setLevel",
+    "prompts/get",
+    "prompts/list",
+    "resources/list",
+    "resources/read",
+    "resources/templates/list",
+    "resources/subscribe",
+    "resources/unsubscribe",
+    "tools/call",
+    "tools/list",
+    "notifications/cancelled",
+    "notifications/initialized",
+    "notifications/progress",
+    "notifications/message",
+    "notifications/resources/list_changed",
+    "notifications/resources/updated",
+    "notifications/tools/list_changed",
+    "notifications/prompts/list_changed",
+})
+
+
+class _LockedStdout:
+    """Async stdout adapter shared by MCP and compatibility responses."""
+
+    def __init__(self):
+        self._lock = asyncio.Lock()
+
+    async def write(self, text: str) -> None:
+        async with self._lock:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+
+    async def flush(self) -> None:
+        # ``write`` already flushes; stdio_server expects this method.
+        return None
+
+
+class _ForwardedStdin:
+    """Async-file-shaped source receiving only supported MCP messages."""
+
+    def __init__(self, receive_stream):
+        self._receive_stream = receive_stream
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        await self._receive_stream.aclose()
+
+    def __aiter__(self):
+        return self._receive_stream.__aiter__()
+
+
+def _method_not_found(message: dict) -> str | None:
+    """Return a JSON-RPC error for an unsupported request, if applicable."""
+    method = message.get("method")
+    if not isinstance(method, str) or method in _SUPPORTED_MCP_METHODS:
+        return None
+
+    # Notifications do not receive responses, even when their method is
+    # unsupported.  Requests are identified by the presence of an ``id``.
+    if "id" not in message:
+        return None
+
+    return json.dumps({
+        "jsonrpc": "2.0",
+        "id": message["id"],
+        "error": {
+            "code": -32601,
+            "message": "Method not found",
+        },
+    }) + "\n"
+
+
+@asynccontextmanager
+async def _compat_stdio_server():
+    """Proxy stdio so unknown methods get a clean JSON-RPC response."""
+    send_stream, receive_stream = anyio.create_memory_object_stream[str](0)
+    stdout = _LockedStdout()
+
+    async def read_and_filter() -> None:
+        # Match the SDK's stdio transport: use the binary descriptor wrapped
+        # with an explicit UTF-8 text layer rather than sys.stdin's buffered
+        # text object.
+        stdin = anyio.wrap_file(TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace"))
+        async with send_stream:
+            async for line in stdin:
+                try:
+                    message = json.loads(line)
+                except json.JSONDecodeError:
+                    # Preserve the SDK's existing malformed-input behavior.
+                    await send_stream.send(line)
+                    continue
+
+                error = _method_not_found(message) if isinstance(message, dict) else None
+                if error is not None:
+                    await stdout.write(error)
+                else:
+                    await send_stream.send(line)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(read_and_filter)
+        yield _ForwardedStdin(receive_stream), stdout
 
 # Single router instance, built from config at import time. Kept module-level so
 # every tool shares one allowlist + backend set.
@@ -409,7 +529,20 @@ async def arma_router_status() -> str:
 
 
 def main() -> None:
-    mcp.run()
+    # Keep FastMCP for registration, schema generation, and tool dispatch, but
+    # use the compatibility stdio boundary so unsupported request methods get
+    # a valid JSON-RPC method-not-found response.
+    anyio.run(_run_stdio_compat)
+
+
+async def _run_stdio_compat() -> None:
+    async with _compat_stdio_server() as (stdin, stdout):
+        async with stdio_server(stdin=stdin, stdout=stdout) as (read_stream, write_stream):
+            await mcp._mcp_server.run(  # type: ignore[reportPrivateUsage]
+                read_stream,
+                write_stream,
+                mcp._mcp_server.create_initialization_options(),  # type: ignore[reportPrivateUsage]
+            )
 
 
 if __name__ == "__main__":
